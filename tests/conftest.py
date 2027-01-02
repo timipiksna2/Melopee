@@ -82,6 +82,8 @@ def app_dir(tmp_path, monkeypatch) -> Path:
     monkeypatch.setattr(updater, "boot_drives", lambda: [])
     monkeypatch.setattr(updater, "_touch", _forbidden("restart a board"))
     monkeypatch.setattr(volume, "SystemVolume", _forbidden("change the volume"))
+    monkeypatch.setattr(volume.PeakMeter, "__init__", lambda self: None)  # the window's second choice for its bars
+    monkeypatch.setattr(volume.PeakMeter, "get", lambda self: 0.5)
     monkeypatch.setattr(spotify_window, "read_title", lambda: None)
     monkeypatch.setattr(spotify_window, "is_open", lambda: spotify_window.read_title() is not None)
     monkeypatch.setattr(old_driver, "running", lambda *_a: False)
