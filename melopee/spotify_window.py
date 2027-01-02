@@ -43,8 +43,8 @@ def state_from_title(title: str) -> bool | None:
     return True if " - " in title else None
 
 
-def read_title() -> str | None:
-    """Spotify's window title, or None when it tells nothing (Spotify isn't running here, an ad)."""
+def _find(wanted) -> str | None:
+    """The title of the first of Spotify's windows whose title is wanted. Hidden ones count: it may be in the tray."""
     found: list[str] = []
 
     def check(hwnd, _):
@@ -53,13 +53,23 @@ def read_title() -> str | None:
         if cls.value.startswith("Chrome_WidgetWin"):
             title = ctypes.create_unicode_buffer(512)
             _user32.GetWindowTextW(hwnd, title, 512)
-            if state_from_title(title.value) is not None and _exe(hwnd) == "spotify.exe":
+            if wanted(title.value) and _exe(hwnd) == "spotify.exe":
                 found.append(title.value)
                 return False
         return True
 
     _user32.EnumWindows(_ENUM(check), 0)
     return found[0] if found else None
+
+
+def read_title() -> str | None:
+    """Spotify's window title, or None when it tells nothing (Spotify isn't running here, an ad)."""
+    return _find(lambda title: state_from_title(title) is not None)
+
+
+def is_open() -> bool:
+    """Whether Spotify's program runs on this PC, whatever its window says."""
+    return _find(lambda title: True) is not None
 
 
 def is_playing() -> bool | None:

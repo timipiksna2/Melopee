@@ -627,8 +627,8 @@ class Dropdown(_Moving):
     def open(self) -> None:
         if Dropdown._open is not None:
             Dropdown._open.close(now=True)
-        Dropdown._open = self
         self._list = _List(self)
+        Dropdown._open = self
         self._cv.focus_set()
         self._go()
 
@@ -934,6 +934,8 @@ class Switch(_Moving):
             self._turn(not self._on)
             if self._cmd:
                 self._cmd()
+
+    invoke = toggle
 
     def configure(self, require_redraw=False, **kw):
         if "command" in kw:

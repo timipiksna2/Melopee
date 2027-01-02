@@ -31,11 +31,13 @@ a light under every key. The keyboard's firmware is called **Pepinot** and is in
 apps*) and restart the PC. It starts hidden with Windows, and with both running every key is answered twice: "Could not
 like" before "Liked", or a song that pauses and plays again.
 
-You need Windows 10 or 11, the keyboard, and for controlling playback **Spotify Premium** (a rule of Spotify's Web API).
+You need 64-bit Windows 10 or 11, the keyboard, and **Spotify Premium**: the Spotify app that you make in step 2 only
+works if its owner has it.
 
 1. Download `Melopee-…-windows.zip` from **Releases**, extract the whole folder, and start `Melopee.exe` in it.
    The program isn't signed, so Windows may say "Windows protected your PC". *More info → Run anyway* starts it.
-   If you'd rather not, run it from source (below).
+   If *Smart App Control* blocks it (it is on in some Windows 11 PCs), Windows has no exception for a single program.
+   In that case, or if you'd rather not, run it from source (below).
 2. Make your own free Spotify app. Melopee has no shared one, so nobody else sits between you and Spotify.
    - Open <https://developer.spotify.com/dashboard> and log in with your Spotify account.
    - Press **Create app**. *App name* and *App description* can be anything (but don't start the name with "Spot").
@@ -44,7 +46,9 @@ You need Windows 10 or 11, the keyboard, and for controlling playback **Spotify 
      If it asks which API you use, choose *Web API*.
    - Accept the developer terms and press **Save**.
    - Copy the **Client ID** from your new app's page. The client secret isn't needed; never share it.
-   The app has these steps too (*Step by step* in the account card), with buttons that copy all three texts.
+   - If you already have such an app, you can use it: add the address above to its Redirect URIs, and copy its Client ID.
+
+   Melopee has these steps too (*Step by step* in the account card), with buttons that copy all three texts.
 3. Paste the Client ID into Melopee and press **Connect**. Your browser opens: log in if it asks, then press **Agree**.
    Back in Melopee, choose your playlists on the *Buttons* tab.
 
@@ -64,7 +68,20 @@ there and connect again. Someone else should make their own Spotify app; to shar
 Management* on its page (at most five people).
 
 The **Guide** button in the app explains every setting. Under *About* are the terms of use and the privacy notes
-(also in [ABOUT.md](ABOUT.md)): no server, no analytics, everything stays on your PC.
+(also in [ABOUT.md](ABOUT.md)): no server of its own and no analytics. Your settings and login stay on your PC; Melopee
+talks only to Spotify and, for updates, to GitHub.
+
+Spotify ends every login six months after it was made. Melopee then says that the login has expired: press **Connect**
+again. The window can be used without a mouse (Tab, arrow keys, space and Return), but screen readers can't read it:
+CustomTkinter, which draws it, doesn't tell them anything.
+
+## Uninstall
+
+1. If you want the keyboard's original software back, restore it first: settings → *Keyboard software* → *Update or
+   restore*. Its only backup is in the folder that step 3 deletes.
+2. Switch off **Start with Windows** in the settings, and quit Melopee: right-click the tray icon → *Quit*.
+3. Delete the folder with the program and `%APPDATA%\Melopee` (settings, login, backups and log).
+4. Remove its access to your account at <https://www.spotify.com/account/apps>.
 
 ## The keyboard
 
@@ -98,34 +115,51 @@ button again.
 By hand, without a backup: in that mode a drive called **RPI-RP2** appears. Copy `Pepinot.uf2` (in the download) onto it.
 
 How the backup works: [firmware/backup_helper](firmware/backup_helper) is a small program that runs in the board's memory
-only, reads the flash and sends it over USB. It has no code that writes to the flash. `python firmware/backup_helper/build.py`
-builds it.
+only, reads the flash and sends it over USB. It has no code that writes to the flash. It
+is built with the firmware, see below.
 
-To build it yourself, with [arduino-cli](https://arduino.github.io/arduino-cli/), the
-[arduino-pico](https://github.com/earlephilhower/arduino-pico) core and the libraries *Adafruit TinyUSB*,
-*Adafruit NeoPixel* and *U8g2*:
+To build both yourself you need Windows, Python and [arduino-cli](https://arduino.github.io/arduino-cli/) 1.6.0:
 
 ```
-arduino-cli compile --fqbn rp2040:rp2040:seeed_xiao_rp2040:usbstack=tinyusb firmware/Pepinot
+arduino-cli config init --additional-urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+arduino-cli core update-index
+arduino-cli core install rp2040:rp2040@6.4.0
+arduino-cli lib install "U8g2@2.36.19" "Adafruit NeoPixel@1.15.6"
+python firmware/build.py Pepinot.uf2
+python firmware/backup_helper/build.py
 ```
+
+TinyUSB comes with the core. Don't install the library *Adafruit TinyUSB*: it would be used instead. If arduino-cli has a
+configuration already, use `arduino-cli config add board_manager.additional_urls` with that address for the first line.
+With the same versions the result is exactly the published file (v0.8.0-alpha was made in a folder with a long path, which
+changes the order of its parts: for that one add `--long-path`).
 
 [PROTOCOL.md](PROTOCOL.md) describes the messages between the app and the keyboard.
 
 ## Run from source
 
-With Python 3.12:
+With Python 3.12 or 3.13:
 
 ```powershell
-py -3.12 -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+py -3.13 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt -c constraints.txt
 .\start.cmd
 ```
 
-To make the `.exe`: `.venv\Scripts\python -m pip install pyinstaller`, then `.venv\Scripts\python tools\build_exe.py`.
+`constraints.txt` has the exact versions that Melopee is tested with. To test it, and to make the `.exe` and its `.zip`
+(with Python 3.13.16 or newer):
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-dev.txt -c constraints.txt
+.venv\Scripts\python -m pytest
+.venv\Scripts\python tools\build_exe.py
+```
+
+The tests need no keyboard, no Spotify account and no network, and leave your settings alone.
 
 ## Licence and credits
 
-[MIT](LICENSE), except for the Melopee logo: all rights reserved. The idea, the keyboard and the first software are by [KnedlOF](https://github.com/KnedlOF); Melopee
+[MIT](LICENSE), except for the [logos](THIRD_PARTY.md#not-under-the-mit-licence): all rights reserved. The idea, the keyboard and the first software are by [KnedlOF](https://github.com/KnedlOF); Melopee
 and Pepinot are a new app and firmware that speak the same language. Other people's work in here is listed in
 [THIRD_PARTY.md](THIRD_PARTY.md). Song names, covers and the Spotify logo belong to Spotify and its licensors. The
 pictures on this page show made-up songs.

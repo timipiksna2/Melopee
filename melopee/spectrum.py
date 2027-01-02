@@ -28,6 +28,7 @@ class Spectrum:
         self.available = True  # False while loopback capture doesn't work
         self._possible = True  # False without the packages it needs
         self._lock = threading.Lock()
+        self._asking = threading.Lock()
         self._thread: threading.Thread | None = None
         self._run = threading.Event()
         self._gain = 1e-3
@@ -35,14 +36,15 @@ class Spectrum:
 
     def want(self, user: str, on: bool) -> None:
         """Shared by the window (visualizer) and the service (music lights): runs while anyone wants it."""
-        if on:
-            self._users.add(user)
-        else:
-            self._users.discard(user)
-        if self._users:
-            self.start()
-        else:
-            self.stop()
+        with self._asking:  # they can both ask first in the same moment, but one thread listens for them
+            if on:
+                self._users.add(user)
+            else:
+                self._users.discard(user)
+            if self._users:
+                self.start()
+            else:
+                self.stop()
 
     # ---- control ------------------------------------------------------------
 
@@ -87,7 +89,7 @@ class Spectrum:
         while self._run.wait():
             try:
                 speaker = sc.default_speaker()
-                mic = sc.get_microphone(id=str(speaker.name), include_loopback=True)
+                mic = sc.get_microphone(id=speaker.id, include_loopback=True)  # two can have the same name
                 checked = heard = last = time.monotonic()
                 with mic.recorder(samplerate=RATE, blocksize=BLOCK * 2) as rec:
                     waiting = getattr(rec, "_capture_available_frames", None)
@@ -108,6 +110,7 @@ class Spectrum:
                         if parts:
                             heard = now
                             mono = np.concatenate([p.mean(axis=1) if p.ndim > 1 else p for p in parts])[-BLOCK:]
+                            mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)  # one would stay for ever
                             buf = np.concatenate((buf[len(mono):], mono))
                         elif now - heard > 0.06:  # nothing plays: Windows then sends no sound at all
                             buf[:] = 0

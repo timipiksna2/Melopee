@@ -1,0 +1,43 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write  # the draft release
+      id-token: write  # these three: the proof of where the files were made
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Has every change got its version?
+        shell: bash
+        run: if grep -n "^## Not released" CHANGELOG.md; then exit 1; fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-dev.txt -c constraints.txt
+      - run: python -m pytest -q
+      - run: python tools/build_exe.py
+      - name: Add the firmware and the checksums; this fails if the tag is another version than the app
+        shell: bash
+        run: |
+          n=$(sed -n 's/^FIRMWARE_VERSION = \([0-9]*\).*/\1/p' melopee/updater.py)
+          cp melopee/assets/pepinot.uf2 "dist/Pepinot-v0.$n.0-alpha.uf2"
+          cd dist
+          sha256sum "Melopee-${GITHUB_REF_NAME#v}-windows.zip" Pepinot-*.uf2 > SHA256SUMS.txt
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.uf2
+      - name: A draft, to try before it is published by hand
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.uf2 dist/SHA256SUMS.txt --draft --verify-tag --title "Melopee $GITHUB_REF_NAME" --notes "See CHANGELOG.md"

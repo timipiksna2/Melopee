@@ -13,6 +13,7 @@ Only the program's own files are replaced; other files in the folder, and the se
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import zipfile
 from ctypes import wintypes as wt
 from pathlib import Path
@@ -40,8 +42,11 @@ log = logging.getLogger(__name__)
 EXE = brand.SLUG + ".exe"
 NEW, OLD = "update-new", "update-old"  # folders in the app's own folder, while it is being updated
 READY, RUNS = "ready", "runs"          # in NEW: the copy that is put in place; the new program's sign that it runs
+MADE = "made-by-update.txt"            # in both: what the update put there. Nothing else in them is ever deleted
 START_S = 60                           # so long it may take to give it (a virus scanner reads it all first)
 RESULT = APP_DIR / "update.json"       # what the new version has to say after its first start
+_clearing = threading.Lock()           # only one at a time may remove what is in NEW and OLD
+_begun = threading.Event()             # an update makes new files there: what tidy() is after goes with it
 MAX_ZIP, MAX_FILES = 200 << 20, 700 << 20
 ASK_EVERY_S = 24 * 3600
 
@@ -96,8 +101,38 @@ def _remove(path: Path) -> None:
 
     if path.is_dir():
         shutil.rmtree(path, onexc=writable)
-    else:
+        return
+    try:
         path.unlink(missing_ok=True)
+    except PermissionError as e:
+        writable(os.unlink, path, e)
+
+
+def _made(folder: Path) -> list[str]:
+    """What an update put into the folder. Somebody else's folder can have the same name."""
+    there = {p.name for p in folder.iterdir()}
+    if MADE in there:
+        return [n for n in (folder / MADE).read_text("utf-8").splitlines() if n in there]
+    if folder.name == NEW:  # versions up to 0.31 kept no list: only if nothing else is in there
+        ours = there <= {"new.zip", brand.SLUG, READY, RUNS}
+    else:  # the program before this one: every part of it has its successor in the app's folder
+        ours = EXE in there and all((folder.parent / n).exists() for n in there)
+    return sorted(there) if ours else []
+
+
+def _clear(folder: Path) -> None:
+    """Deletes what an update made, and the folder itself if that was all."""
+    if folder.is_dir():
+        for name in _made(folder):
+            _remove(folder / name)
+        (folder / MADE).unlink(missing_ok=True)  # last: after an interruption it's still known what is left
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+
+def _claim(folder: Path, names) -> None:
+    folder.mkdir()
+    (folder / MADE).write_text("\n".join(names), "utf-8")
 
 
 def _patiently(what, seconds: float = 20.0) -> None:
@@ -153,10 +188,15 @@ def unpack(archive: Path, to: Path) -> Path:
 def prepare(release: Release, app: Path, report=lambda step, share: None) -> Path:
     """Everything up to the point where the app has to close. Returns the new program."""
     new = app / NEW
+    with _clearing:
+        _begun.set()
     try:
-        if new.exists():
-            _patiently(lambda: _remove(new), 5)
-        new.mkdir()
+        for folder in (new, app / OLD):
+            _patiently(lambda f=folder: _clear(f), 5)
+            if folder.exists():
+                raise UpdateError(f"There are other files in the folder {folder.name} next to {EXE}. Move them somewhere "
+                                  "else and try again.")
+        _claim(new, ("new.zip", brand.SLUG, READY, RUNS))
         if shutil.disk_usage(app).free < release.size * 8:
             raise UpdateError("There isn't enough free space on this drive.")
         report("Downloading", 0.0)
@@ -257,26 +297,33 @@ def _ended(pid: int, seconds: float) -> bool:
 
 
 def swap(source: Path, app: Path, patience: float = 20.0) -> None:
-    """Puts the program in source in the place of the one in app. After an error everything is as before."""
+    """Puts the program in source in the place of the one in app. After an error everything is as before, and also while
+    it waits for a file that is in use: the PC may be turned off at any time."""
     old = app / OLD
-    if old.exists():
-        _patiently(lambda: _remove(old), patience)
-    old.mkdir()
     # the .exe goes first and comes last: it never stands next to an _internal that isn't its own
     names = sorted((p.name for p in source.iterdir()), key=lambda n: n != EXE)
-    done = []
+    _patiently(lambda: _clear(old), patience)
+    if old.exists():
+        raise FileExistsError(errno.EEXIST, f"There are other files in the folder {OLD}")
+    _claim(old, names)
+    _patiently(lambda: _exchange(names, source, app, old, patience), patience)
+
+
+def _exchange(names: list[str], source: Path, app: Path, old: Path, patience: float) -> None:
+    """All of it or nothing. It can be called again after an error."""
     try:
         for name in names:
-            if (app / name).exists():
-                _patiently(lambda: os.rename(app / name, old / name), patience)
-                done.append((app / name, old / name))
+            if (app / name).exists() and not (old / name).exists():
+                os.rename(app / name, old / name)
         for name in reversed(names):
-            _patiently(lambda: os.rename(source / name, app / name), patience)
-            done.append((source / name, app / name))
+            if (source / name).exists():
+                os.rename(source / name, app / name)
     except OSError:
-        for was, now in reversed(done):  # each by itself: one that fails doesn't keep the others from going back
+        back = [(app / n, source / n) for n in names if not (source / n).exists()]
+        back += [(old / n, app / n) for n in reversed(names) if (old / n).exists()]
+        for now, was in back:  # each by itself: one that fails doesn't keep the others from going back
             try:
-                _patiently(lambda: os.rename(now, was), patience)
+                _patiently(lambda: os.rename(now, was), 3 * patience)  # without it there is no whole program
             except OSError as e:
                 log.error("update: %s couldn't go back to %s: %s", now, was, e)
         raise
@@ -290,6 +337,34 @@ def _window_works() -> None:
     root = tkinter.Tk()
     root.withdraw()
     root.destroy()
+
+
+def self_test() -> int:
+    """--self-test: is everything in the .exe that the app needs? tools/build_exe.py and GitHub's build ask that, on a PC
+    without Python. 0 is yes; else self-test.txt in the current folder says what is missing. Needs no keyboard and no
+    network, and leaves the settings alone."""
+    try:
+        import comtypes  # noqa: F401
+        import hid  # noqa: F401
+        import numpy  # noqa: F401
+        import psutil  # noqa: F401
+        import pycaw.pycaw  # noqa: F401
+        import pystray._win32  # noqa: F401
+        import soundcard  # noqa: F401  it reads a file of its own when it is imported
+        import spotipy  # noqa: F401
+
+        from . import updater
+        _window_works()
+        for name in ("assets/logo.png", "assets/lockup.png", "assets/fonts/Lexend-400.ttf", "../CHANGELOG.md", "../ABOUT.md"):
+            if not (updater.ASSETS.parent / name).stat().st_size:
+                raise OSError(f"{name} is empty")
+        if not updater.for_flash(updater.BUNDLED.read()) or not updater.ram_only(
+                (updater.ASSETS / "backup_helper.uf2").read_bytes()):
+            raise OSError("a firmware file is damaged")
+    except Exception:  # noqa: BLE001
+        Path("self-test.txt").write_text(traceback.format_exc(), "utf-8")
+        return 1
+    return 0
 
 
 def _note(error: str) -> None:
@@ -349,10 +424,15 @@ def tidy() -> None:
     app = home()
     left = [app / n for n in (NEW, OLD) if app and (app / n).is_dir()]
 
+    def clear(folder: Path) -> None:
+        with _clearing:
+            if not _begun.is_set():
+                _clear(folder)
+
     def run() -> None:
         for p in left:
             try:
-                _patiently(lambda: _remove(p))
+                _patiently(lambda f=p: clear(f))
             except OSError as e:
                 log.info("could not remove %s yet: %s", p, e)
 

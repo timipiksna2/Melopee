@@ -1,0 +1,19 @@
+# Settings for the tools that check the code. The app itself isn't installed as a package: see README.md.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+addopts = "-ra --strict-markers"
+xfail_strict = true
+markers = [
+    "windows: needs Windows itself (its drawing, its windows); skipped elsewhere",
+    "gui: opens the app's window; only with MELOPEE_WINDOW_TESTS=1",
+]
+filterwarnings = [
+    "error::pytest.PytestUnhandledThreadExceptionWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
+
+[tool.ruff.lint]
+dummy-variable-rgx = "^_+$"  # by default a method like _this may be overwritten unseen
+select = ["E9", "F"]  # syntax errors, and names that are undefined, unused or overwritten

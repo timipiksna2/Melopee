@@ -20,7 +20,8 @@
 //       line (0 artist, 1 title), width u16, height, offset u16, then up to 57 bytes of it. Shown once
 //       complete, until the next '2' / '3' for that line.
 //       The knob rests at 50: the middle 3 % of its way all count as 50.
-//   input report byte 6 = volume 0..100 (calibrated), byte 8 = firmware version (8 = "v0.8.0-alpha"),
+//   v9: ... the middle 1 %.
+//   input report byte 6 = volume 0..100 (calibrated), byte 8 = firmware version (9 = "v0.9.0-alpha"),
 //   byte 9 = number of key LEDs, bytes 10-11 = raw knob reading 0..4095 (little endian)
 // Other improvements: debounced buttons that never lose a quick press, filtered knob,
 // Cyrillic + Latin Extended text, smooth marquee scrolling, proper two-line notifications,
@@ -36,7 +37,7 @@
 
 #include "types.h"
 
-#define FW_VERSION 8  // shown as v0.8.0-alpha
+#define FW_VERSION 9  // shown as v0.9.0-alpha
 #define KEYBOARD_NAME "Pepinot"  // on its screen and over USB
 #define NUM_KEYS 6
 #define LED_PIN D7
@@ -47,7 +48,7 @@
 // Key order = protocol order.
 enum { K_LIKE, K_MULTI, K_PLAYLIST, K_PREV, K_PAUSE, K_NEXT };
 const uint8_t KEY_PINS[NUM_KEYS] = {D1, D2, D3, D10, D9, D8};
-// Position of each key's LED in the chain, measured with firmware/led_probe:
+// Position of each key's LED in the chain (measured):
 // LED 0 like, 1 multi, 2 playlist, 3 prev, 4 pause, 5 next (same as the key order).
 const uint8_t KEY_LED[NUM_KEYS] = {0, 1, 2, 3, 4, 5};
 
@@ -259,7 +260,7 @@ int timeRoom(uint32_t lenS, bool minus, bool hours) {
   return tightStr(0, 0, s, false);
 }
 
-// Draws title + artist + the chosen progress layout (see the mockups in progress_bar_options.png).
+// Draws title + artist + the chosen progress layout.
 void drawTrack() {
   uint8_t st = progLen ? cfg.progStyle : 0;
   float p = progLen ? (float)progNow() / progLen : 0;
@@ -456,8 +457,9 @@ float knobPercent(float raw) {
   hi -= dead;
   float t = (raw - lo) / (mid - lo);  // 0..1 on the first section
   float pct = t <= 1.0f ? 50.0f * t : 50.0f + 50.0f * (raw - mid) / (hi - mid);
-  // v8: a resting place at 50, so the middle is easy to hit; the rest of the way makes up for it
-  const float rest = 1.5f;
+  // A resting place at 50, so the middle is easy to hit; the rest of the way makes up for it.
+  // v9: +-0.5 %. With v8's 1.5 and the hysteresis below the knob seemed to be stuck there.
+  const float rest = 0.5f;
   if (fabsf(pct - 50.0f) <= rest) pct = 50.0f;
   else if (pct < 50.0f) pct *= 50.0f / (50.0f - rest);
   else pct = 100.0f - (100.0f - pct) * 50.0f / (50.0f - rest);

@@ -24,7 +24,7 @@ from . import picture
 from .text import for_display
 from .config import PROGRESS_STYLES, Config
 from .device import Disconnected, Keyboard
-from .spotify_client import NoDevice, Playback, SpotifyClient
+from .spotify_client import NoDevice, Playback, SpotifyClient, Unsure
 
 log = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ REPEAT_CYCLE = {"off": "context", "context": "track", "track": "off"}
 REPEAT_TEXT = {"off": "Repeat off", "context": "Repeat all", "track": "Repeat one"}
 MEDIA_ACTIONS = ("pause", "next", "previous")
 IDLE_POLL_S = 4.0       # poll slower when nothing is playing
-PLAY_POLL_S = 5.0       # firmware v4+ counts the song time itself; polls only catch skips and seeks
+PLAY_POLL_S = 5.0       # window and keyboard count the song's time themselves; polls only catch skips and seeks
 WINDOW_POLL_S = 20.0    # playing on this PC: Spotify's window title shows changes, polls only catch seeks
 TITLE_RETRY_S = (1.5, 3.0)  # Spotify's answer doesn't match its window yet: ask again after this long
 IDLE_LONG_S = (300, 15.0, 3600, 60.0)  # nothing played for 5 min: every 15 s; for an hour: every 60 s
@@ -41,9 +41,18 @@ REST_DIM = 20           # resting / night "dim": % of the normal light level (fi
 NET_BACKOFF_MAX_S = 60  # offline: wait 2, 4, 8 ... up to this long between polls
 ASLEEP_MAX_S = 600      # no polling after a sleep event, unless no resume came for this long
 STALL_S = 20.0          # watchdog: log a stack trace if a thread is stuck this long
-MAX_BACKOFF_S = 3600    # honour Spotify's Retry-After (poking it early can make the block longer)
+MAX_BACKOFF_S = 24 * 3600  # honour Spotify's Retry-After (poking it early can make the block longer)
+REFUSALS_MOST = 3       # so many polls refused in a row are no hiccup: what is shown isn't true any more
+PRESS_KEEP_S = 5.0      # a key press that had to wait longer is dropped: by now another song may be playing
+HANG_S = 3.5            # no answer takes this long: the network swallows what is sent
+DEVICE_LETTERS = 14     # of a device's name: one line of a pop-up
+KEYS_ONLY_S = 15.0      # Spotify's servers don't see this PC: so long, keys go to its program here without asking them
+LOOK_AGAIN_S = 1.0      # after a command, Spotify's window shows the change within this time
 OWN_TOGGLE_S = 1.5      # this soon after our own play/pause, trust it over Spotify's (slower) answer
 VOLUME_GAP_S = 0.3      # Spotify volume: at most one request in this time while the knob turns
+LOCKED_S = 60           # a device that has refused a volume isn't asked again for so long
+LOCKED_TELL_S = 1.0     # "Volume locked" stays for 2.5 s: often enough to hide the volume bar while the knob turns
+LOCKED_LOOK_S = 2.0     # the knob is turned on a locked device: is it still that one? Asked at most this often
 VOLUME_KEEP_S = 20       # a knob turn that could not be sent is worth sending this long; later it would only surprise
 VOLUME_HOLD_S = 5.0     # ... and none for this long after Spotify refused one
 LIKE_DOUBLE_S = 0.6     # second Like press within this time on the same song = unlike
@@ -119,13 +128,16 @@ class Service:
 
         self._client: SpotifyClient | None = None
         self._client_lock = threading.Lock()
-        self._actions: queue.Queue[str] = queue.Queue()
+        self._actions: queue.Queue[tuple[str, float | None]] = queue.Queue()
         self._stop = threading.Event()
         self._lent, self._let_go = threading.Event(), threading.Event()  # see lend_keyboard
         self._shown: tuple[str, str] | None = None
         self._next_poll = 0.0
         self._backoff_until = 0.0  # Spotify's rate limit
         self._net_until = 0.0      # no connection: next try
+        self._hung_till = 0.0      # when the last request that hung was over
+        self._counts: dict[str, float] = {}  # key -> the time of its newest press, or since when it has been done
+        self._logged_out = False   # by the user: the next login asks for the account
         self._like_was = config.shows_liked
         self._stats_asked = 0.0
         self._ask_state = False
@@ -133,13 +145,21 @@ class Service:
         self._last_pb: Playback | None = None
         self._last_pb_at = 0.0
         self._window_title: str | None = None  # Spotify's window on this PC (see spotify_window)
+        self._polled_title: str | None = None  # ... when Spotify last answered
         self._title_retries = 0
         self._toggled_at = float("-inf")  # when the app itself last played or paused
         self._pending_volume: int | None = None
         self._volume_at = float("-inf")   # last request
         self._volume_hold_until = 0.0
+        self._volume_refused: tuple[str | None, float] = (None, 0.0)  # the device that takes none, and since when
+        self._refused_at: float | None = None  # by a device that isn't known yet
+        self._locked_told_at = float("-inf")
         self._volume_held: int | None = None  # what the knob says, for when a device is there again
         self._volume_held_at = 0.0
+        self._volume_held_for: str | None = None  # the device it was meant for
+        self._keys_only_until = 0.0  # see KEYS_ONLY_S
+        self._playing_on: str | None = None  # the device that the keys are for, as far as it was told
+        self._paused_by_key_at = float("-inf")  # see _stood_in
         self._volume_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._beats: dict[str, float] = {}
@@ -169,7 +189,8 @@ class Service:
         self._active_at = time.monotonic()  # last time music played or a key was pressed
         self._rest_sent: tuple | None = None
         self._clock_at = 0.0
-        self._net_fail = 0                  # network errors in a row (background polls)
+        self._net_fail = 0                  # network errors in a row
+        self._refusals = 0                  # polls in a row that Spotify refused
         self._asleep_at: float | None = None  # PC going to sleep: no Spotify polls
 
     # ---- lifecycle --------------------------------------------------------
@@ -248,8 +269,8 @@ class Service:
         if not cid:
             return None
         with self._client_lock:
-            if self._client is None or self._client.client_id != cid:
-                if self._client is not None:
+            if self._client is None or self._client.closed or self._client.client_id != cid:
+                if self._client is not None and self._client.client_id != cid:
                     self._client.logout()  # token belongs to the old app
                     self._backoff_until = 0.0  # ... and so does its rate limit
                 self._client = SpotifyClient(cid, self.config.redirect_uri)
@@ -259,7 +280,8 @@ class Service:
         sp = self.client()
         if sp is None:
             raise RuntimeError("Enter a Client ID first")
-        name = sp.login(stop)
+        name = sp.login(stop, ask_who=self._logged_out)
+        self._logged_out = False
         self._net_until = 0.0
         self._next_poll = 0.0
         return name
@@ -277,17 +299,22 @@ class Service:
             raise
 
     def logout(self) -> None:
+        self._logged_out = True
         sp = self.client()
-        if sp:
-            sp.logout()
-        self._next_poll = 0.0
+        try:
+            if sp:
+                sp.logout()
+        finally:
+            self._next_poll = 0.0
 
     # ---- keyboard thread --------------------------------------------------
 
     def _keyboard_loop(self) -> None:
-        volume = None
+        volume = fw = None
         while not self._stop.is_set():
             self._beat("keyboard")
+            if self._lent.is_set() or not self.kb.connected:
+                self.spectrum.want("lights", False)
             if self._lent.is_set():  # the updater has it
                 self.kb.close()
                 self.status["keyboard"] = False
@@ -311,6 +338,7 @@ class Service:
                 self._rest_sent = None
                 self._clock_at = 0.0
                 self._wd_logged = False
+                fw = None
                 self._next_poll = 0.0
             try:
                 self._sync_rest()
@@ -330,18 +358,12 @@ class Service:
             if self.kb.watchdog_reset and not self._wd_logged:
                 self._wd_logged = True
                 log.warning("The keyboard was restarted by its watchdog (its firmware had stopped responding)")
-            if self.status.get("fw") != self.kb.fw_version:
-                self.status["fw"] = self.kb.fw_version
+            if fw != self.kb.fw_version:
+                fw = self.status["fw"] = self.kb.fw_version
                 self._shown = None  # re-send the song with the right text conversion
             for kind, value in events:
                 if kind == "button":
-                    log.info("button %s", value)
-                    now = time.monotonic()
-                    self.status.update(last_button=value, last_button_at=now)
-                    self._active_at = now  # a key press ends resting
-                    if self.config.reactive_keys:
-                        self.press_effect(KEY_INDEX[value])
-                    self._actions.put((value, now))  # type: ignore[arg-type]
+                    self._pressed(value)  # type: ignore[arg-type]
                 elif kind == "volume":
                     if self.calibrating:
                         continue
@@ -359,11 +381,35 @@ class Service:
                         except Exception:
                             log.exception("Setting Windows volume failed")
                     elif mode == "spotify":
-                        with self._volume_lock:
-                            first = self._pending_volume is None
-                            self._pending_volume = value  # type: ignore[assignment]
-                        if first:
-                            self._actions.put(("volume", time.monotonic()))
+                        self._knob_turned(value)
+
+    def _knob_turned(self, value: int) -> None:
+        """The knob is for Spotify's volume, and has made a step."""
+        now, pb = time.monotonic(), self._last_pb
+        device, refused_at = self._volume_refused
+        if pb and (pb.volume_locked or pb.device is not None and pb.device == device and now - refused_at < LOCKED_S):
+            # The keyboard draws its volume bar by itself, and this takes its place. Asked first, Spotify would be late.
+            if now - self._locked_told_at >= LOCKED_TELL_S:
+                self._locked_told_at = now
+                self._notify("Volume locked")
+            if now - self._last_pb_at > LOCKED_LOOK_S:  # the music may be elsewhere by now
+                self._next_poll = min(self._next_poll, now)
+            return
+        with self._volume_lock:
+            first = self._pending_volume is None
+            self._pending_volume = value
+        if first:
+            self._actions.put(("volume", now))
+
+    def _pressed(self, key: str) -> None:
+        now = time.monotonic()
+        log.info("button %s", key)
+        self.status.update(last_button=key, last_button_at=now)
+        self._active_at = now  # a key press ends resting
+        if self.config.reactive_keys:
+            self.press_effect(KEY_INDEX[key])
+        self._counts[key] = now
+        self._actions.put((key, now))
 
     @staticmethod
     def lights_for(cfg: Config, fw_version: int = 0, like: str | None = None) -> tuple:
@@ -732,7 +778,7 @@ class Service:
             if not self._dark:
                 self.go_dark(event)
         elif event in ("resume", "resume_user", "display_on") and self._dark:
-            if event == "resume" and cfg.off_on_screen_off and self._screen_off:
+            if event == "resume" and self._screen_off:
                 return  # Windows woke up by itself and left the monitor off
             self.wake(event)
 
@@ -762,11 +808,14 @@ class Service:
 
     def _watchdog_loop(self) -> None:
         reported: set[str] = set()
+        now = time.monotonic()
         while True:
             self._look_for_old_driver()
             if self._stop.wait(5.0):
                 return
-            now = time.monotonic()
+            before, now = now, time.monotonic()
+            if now - before > STALL_S:  # the PC slept, and no thread has had its turn yet
+                continue
             for name in ("keyboard", "spotify"):
                 stuck = now - self._beats.get(name, now)
                 if stuck < STALL_S:
@@ -803,17 +852,37 @@ class Service:
                 action = self._actions.get(timeout=min(wait, 0.5))
             except queue.Empty:
                 action = None
+            began = time.monotonic()
             if action:
                 self._run(self._do_action, *action)
                 if action[0] != "volume":  # the volume changes nothing that a poll would show
                     self._next_poll = min(self._next_poll, time.monotonic() + 0.5)
-            elif time.monotonic() >= self._next_poll:
-                self._next_poll = planned = time.monotonic() + self._poll_interval()
-                asleep = self._asleep_at is not None and time.monotonic() - self._asleep_at < ASLEEP_MAX_S
-                if not self.paused_for() and not asleep:
+            elif began >= self._next_poll:
+                self._next_poll = planned = self._in(self._poll_interval())
+                asleep = self._asleep_at is not None and began - self._asleep_at < ASLEEP_MAX_S
+                if not asleep and (not self.paused_for() or not self._has_login()):
                     self._run(self._poll)
                     if self._next_poll == planned:  # not asked for sooner meanwhile
-                        self._next_poll = time.monotonic() + self._after_poll()
+                        self._next_poll = self._in(self._after_poll())
+            if time.monotonic() - began > HANG_S:
+                self._hung_till = time.monotonic()
+                if action:
+                    self._counts[action[0]] = self._hung_till
+
+    def _has_login(self) -> bool:
+        """Without one a poll asks Spotify nothing: it only clears the song."""
+        sp = self.client()
+        return sp is not None and sp.auth.cache_handler.get_cached_token() is not None
+
+    def _in(self, seconds: float) -> float:
+        """The time of the next poll: after so many seconds, or as soon as Spotify may be asked again."""
+        return time.monotonic() + min(seconds, self.paused_for() or seconds)
+
+    def _too_late(self, key: str, pressed_at: float) -> bool:
+        """Whether a key press doesn't count any more. While a request hangs nothing happens, so people press the
+        key again and again: that is one press, not five songs."""
+        again = pressed_at < min(self._hung_till, self._counts.get(key, 0.0))
+        return again or time.monotonic() - pressed_at > PRESS_KEEP_S
 
     def _watch_window(self) -> None:
         """Poll soon after Spotify's window title changes: a new song, play or pause on this PC."""
@@ -826,14 +895,20 @@ class Service:
             self._window_title = title
             self._title_retries = 0
             self._next_poll = min(self._next_poll, time.monotonic() + 0.3)
+        if title != self._polled_title and self.paused_for() and self._last_pb:
+            # Spotify can't be asked, but the window shows music on this PC
+            played, plays = (bool(spotify_window.state_from_title(t or "")) for t in (self._polled_title, title))
+            self._polled_title = title
+            if (played or plays) and plays != self.status["playing"]:
+                self._note_playing(plays)
 
     def _after_poll(self) -> float:
         """Seconds to the next poll. The Web API can lag behind the window: then ask again, twice at most
         (they also differ for good reasons, such as music playing on a phone)."""
         playing = spotify_window.state_from_title(self._window_title or "")
         pb = self._last_pb
-        matches = playing is None or (
-            bool(pb and pb.is_playing) == playing and (not playing or pb.title in self._window_title))
+        matches = playing is None or (bool(pb and pb.is_playing) == playing and (
+            not playing or pb.here and pb.title in self._window_title))  # not here: it has only just come back to this PC
         if not matches and self._title_retries < len(TITLE_RETRY_S):
             self._title_retries += 1
             return TITLE_RETRY_S[self._title_retries - 1]
@@ -841,14 +916,12 @@ class Service:
 
     def _poll_interval(self) -> float:
         """Seconds to the next background poll. Every call counts against Spotify's limits, so:
-        while a song plays, every few seconds and right after it should end (the keyboard counts
-        the time by itself); with nothing playing, slower and slower."""
+        while a song plays, every few seconds and right after it should end; with nothing playing,
+        slower and slower."""
         pb, now = self._last_pb, time.monotonic()
         if pb and pb.is_playing:
-            if self.kb.fw_version < 4:  # old firmware: the progress bar needs every update
-                return max(1.0, self.config.poll_seconds)
             here = spotify_window.state_from_title(self._window_title or "")
-            every = WINDOW_POLL_S if here else PLAY_POLL_S
+            every = WINDOW_POLL_S if here and pb.here else PLAY_POLL_S
             left = (pb.duration_ms - pb.progress_ms) / 1000 - (now - self._last_pb_at)
             return max(1.0, min(every, left + 0.5)) if left > 0 else every
         idle = now - self._active_at
@@ -866,6 +939,18 @@ class Service:
         self.status["spotify"] = "Rate limited"
         log.warning("Spotify rate limit: pausing API calls for %d s (Spotify asked for %d s)", wait, asked)
 
+    def _offline(self, e: Exception, key: bool) -> None:
+        """No connection: Spotify is asked again after 2, 4, 8 ... s. Until then previous / pause / next go straight
+        to Windows instead of waiting for it. Keys that fail meanwhile don't make that longer."""
+        now = time.monotonic()
+        if not key:
+            self._net_fail += 1
+            self._net_until = now + min(NET_BACKOFF_MAX_S, 2 ** self._net_fail)
+        elif self._net_until <= now:
+            self._net_until = now + 2
+        self.status["spotify"] = "Offline"
+        log.warning("Network error (%d polls in a row, next try in %d s): %s", self._net_fail, self._net_until - now, e)
+
     def _run(self, fn, *args) -> None:
         """Call fn, turning Spotify/network errors into a short keyboard message."""
         try:
@@ -873,7 +958,7 @@ class Service:
         except Disconnected:
             pass
         except NoDevice:
-            self._notify("Open Spotify")
+            self._notify_no_device()
         except SpotifyOauthError as e:
             log.warning("Auth error: %s", e)
             self.status.update(spotify="Login expired", user=None)
@@ -881,7 +966,12 @@ class Service:
         except SpotifyException as e:
             log.warning("Spotify error %s %s: %s", e.http_status, getattr(e, "reason", ""), e.msg)
             reason = (getattr(e, "reason", None) or "").upper()
-            if self.status.get("user") is None and e.http_status != 429:  # it doesn't even say who is logged in
+            if not args and e.http_status != 429:
+                self._refusals += 1
+                if self._refusals == REFUSALS_MOST:
+                    self.status["user"] = None
+                    self._run(self._forget_song)
+            if self.status.get("user") is None and e.http_status != 429:  # nothing works, at the start or for long now
                 self.status["spotify"] = "Offline" if (e.http_status or 0) >= 500 else "Refused"
             if e.http_status == 429:
                 self._rate_limited(e)
@@ -890,36 +980,37 @@ class Service:
             elif reason == "PREMIUM_REQUIRED" or (e.http_status == 403 and "premium" in str(e).lower()):
                 self._notify("Premium needed")
             elif reason == "NO_ACTIVE_DEVICE" and args:
-                self._notify("Open Spotify")
+                self._notify_no_device()
             elif reason == "VOLUME_CONTROL_DISALLOW" and args:
+                # Which one? The music may have moved there since the last poll: the next one tells.
+                self._refused_at, self._next_poll = time.monotonic(), time.monotonic()
                 self._notify("Volume locked")  # this device (phone, TV...) doesn't allow it
             elif args:  # only pop up for button presses, not for background polls
                 self._notify("Spotify error")
         except requests.RequestException as e:
-            self.status["spotify"] = "Offline"
+            self._offline(e, key=bool(args))
             if args:
-                log.warning("Network error: %s", e)
                 self._notify("No connection")
-            else:  # background poll: wait longer after each failure instead of retrying every second
-                self._net_fail += 1
-                wait = min(NET_BACKOFF_MAX_S, 2 ** self._net_fail)
-                self._net_until = time.monotonic() + wait
-                log.warning("Network error (%d in a row, next try in %d s): %s", self._net_fail, wait, e)
         except Exception:
             log.exception("Unexpected error")
             if args:
                 self._notify("Error")
+
+    def _notify_no_device(self) -> None:
+        """When it is open here, playing something in it makes it known to Spotify's servers again."""
+        self._notify("Press Play in Spotify" if spotify_window.is_open() else "Open Spotify")
 
     def _ready_client(self) -> SpotifyClient | None:
         sp = self.client()
         if sp is None:
             self.status.update(spotify="No Client ID", user=None)
             return None
-        if not sp.has_token():
-            self.status.update(spotify="Not logged in", user=None)
-            return None
-        self.status.update(spotify="Connected", user=sp.user_name(), avatar_url=sp.user_image)
-        return sp
+        if sp.has_token():
+            sp.user_name()  # asks once, and then knows it
+            if not sp.closed:  # logged out meanwhile
+                return sp
+        self.status.update(spotify="Login expired" if sp.expired else "Not logged in", user=None)
+        return None
 
     def _check_liked(self, sp: SpotifyClient, pb: Playback | None) -> None:
         """Keeps status['liked'] (True / False / None) for the Like key light."""
@@ -935,7 +1026,8 @@ class Service:
         if tid != last_tid:
             self.status["liked"] = None  # unknown until Spotify answers
         try:
-            self.status["liked"] = sp.is_liked(tid)
+            liked = sp.is_liked(tid)
+            self.status["liked"] = None if sp.closed else liked
         except SpotifyException as e:
             if e.http_status == 429:
                 self._rate_limited(e)  # the same app-wide limit: stop everything, not just this
@@ -961,12 +1053,23 @@ class Service:
                                progress_ms=pb.progress_ms, duration_ms=pb.duration_ms,
                                progress_at=time.monotonic())
 
-    def _online(self) -> None:
+    def _online(self, sp: SpotifyClient) -> None:
         """Spotify has answered: ask at the normal pace again."""
+        if sp.closed:
+            return
         if self._net_fail:
             log.info("Back online after %d failed tries", self._net_fail)
-        self._net_fail = 0
+            if self._last_pb is None or self._last_pb.here:  # its servers may take minutes to see this PC again
+                self._keys_only_until = time.monotonic() + KEYS_ONLY_S
+        self._net_fail = self._refusals = 0
         self._net_until = 0.0
+        self.status.update(spotify="Connected", user=sp.user_name(), avatar_url=sp.user_image)
+
+    def _forget_song(self) -> None:
+        self._set_track(None)
+        self.status["liked"] = None
+        self._show("", "")
+        self._send_progress(0, 0, False)
 
     def _poll(self) -> None:
         sp = self._ready_client()
@@ -977,13 +1080,24 @@ class Service:
             self._send_progress(0, 0, False)
             return
         pb = sp.playback()
-        self._online()
+        if sp.closed:  # logged out meanwhile: the answer is about somebody who is gone
+            return
+        self._online(sp)
+        self._polled_title = self._window_title
+        if pb is not None and not pb.here:  # the user has chosen another device: the keys are for that one
+            self._keys_only_until = 0.0
+        self._say_where(pb)
+        if self._refused_at is not None:
+            if pb is not None and not pb.here:  # Spotify on this PC takes any volume
+                self._volume_refused = pb.device, self._refused_at
+            self._refused_at = None
         if self._volume_held is not None and time.monotonic() - self._volume_held_at > VOLUME_KEEP_S:
             self._volume_held = None
         if pb is not None and self._volume_held is not None:  # a device is there again
             self._volume_hold_until = 0.0
+            meant = pb.here or pb.device is not None and pb.device == self._volume_held_for  # not for a TV that is on now
             with self._volume_lock:
-                if self._pending_volume is None and self.config.volume_mode == "spotify":
+                if meant and self._pending_volume is None and self.config.volume_mode == "spotify":
                     self._pending_volume = self._volume_held
                     self._actions.put(("volume", None))
             self._volume_held = None
@@ -993,14 +1107,26 @@ class Service:
             pb = dataclasses.replace(pb, is_playing=was.is_playing)
             self._next_poll = min(self._next_poll, time.monotonic() + OWN_TOGGLE_S)
         if pb is None or not (pb.title or pb.artist):
-            self._set_track(None)
-            self._show("", "")
-            self._send_progress(0, 0, False)
+            self._forget_song()
         else:
             self._set_track(pb)
             self._show(pb.artist, pb.title)
             self._send_progress(pb.progress_ms, pb.duration_ms, pb.is_playing)
         self._check_liked(sp, pb)
+
+    def _say_where(self, pb: Playback | None) -> None:
+        """The music has moved to another device, and with it what the keys and the knob do."""
+        device = pb and ("this PC" if pb.here else pb.device or pb.device_name)
+        if not pb or not device or device == self._playing_on:
+            return
+        first, self._playing_on = self._playing_on is None, device
+        if first:
+            return
+        name = for_display(pb.device_name, self.config.text_accents, self._cyrillic_mode()).strip()
+        if not name or any(c > "ɏ" and not "Ѐ" <= c <= "џ" for c in name):  # not Latin or Cyrillic
+            name = "another device"
+        log.info("playing on another device now" if not pb.here else "playing on this PC again")
+        self._notify("On this PC" if pb.here else f"On {name[:DEVICE_LETTERS].rstrip()}")
 
     def _send_progress(self, pos: int, length: int, playing: bool) -> None:
         """Firmware v4+ draws the progress bar and keeps counting by itself; each poll corrects it."""
@@ -1026,6 +1152,7 @@ class Service:
     def _show(self, artist: str, title: str) -> None:
         if (artist, title) == self._shown or not self.kb.connected or self._dark:
             return
+        self._shown = (artist, title)  # first: whoever resets it meanwhile wants it sent again
         cfg = self.config
         cyr = self._cyrillic_mode()
         artist_, title_ = (for_display(picture.without_emoji(t), cfg.text_accents, cyr) for t in (artist, title))
@@ -1036,7 +1163,6 @@ class Service:
                     width, bits = picture.draw(text, rows)
                     if width:
                         self.kb.set_picture(rows == picture.TITLE, width, rows, bits)
-        self._shown = (artist, title)
 
     def _show_again(self) -> None:
         """What the keyboard shows is out of date (new text settings, just plugged in, PC awake again):
@@ -1068,28 +1194,69 @@ class Service:
 
     # ---- button actions ---------------------------------------------------
 
-    def _media(self, sp: SpotifyClient | None, action: str) -> None:
+    @staticmethod
+    def _allowed(command, value) -> bool:
+        """False if Spotify doesn't have it for what is playing now, such as shuffle for a radio."""
+        try:
+            command(value)
+        except SpotifyException as e:
+            if e.http_status != 403 or "restriction violated" not in str(e).lower():
+                raise
+            log.info("%s %s: not allowed for what is playing", command.__name__, value)
+            return False
+        return True
+
+    def _media(self, action: str) -> None:
         """Previous / pause / next via the Web API, falling back to a Windows media key
         whenever the API can't do it (no active device, no Premium, rate limit, offline...)."""
-        if sp is None:
-            self._media_key(action)
-            return
         try:
+            keys_only = time.monotonic() < self._keys_only_until and spotify_window.is_open()
+            sp = None if keys_only or self.paused_for() else self._ready_client()
+            if sp is None:
+                self._media_key(action)
+                return
             if action in MEDIA_TEXT:
                 sp.next() if action == "next" else sp.previous()
                 self._action_text(MEDIA_TEXT[action])
             else:
                 self._play_pause(sp)
-        except (NoDevice, SpotifyException, SpotifyOauthError, requests.RequestException) as e:
-            self._use_media_key(action, e)
+            self._online(sp)
+        except requests.RequestException as e:
+            self._offline(e, key=True)
+            if self._still_to_do(action, unsure=isinstance(e, Unsure)):
+                self._media_key(action)
+                self._stood_in(action)
+        except (NoDevice, SpotifyException, SpotifyOauthError) as e:
+            log.info("API %s failed (%s); sending media key instead", action, e)
+            if isinstance(e, SpotifyOauthError):
+                self.status.update(spotify="Login expired", user=None)
+            elif isinstance(e, SpotifyException) and e.http_status == 429:
+                self._rate_limited(e)
+            elif isinstance(e, NoDevice) or e.http_status == 404:
+                self._keys_only_until = time.monotonic() + KEYS_ONLY_S
+            self._media_key(action)
+            self._stood_in(action)
 
-    def _use_media_key(self, action: str, why: Exception) -> None:
-        log.info("API %s failed (%s); sending media key instead", action, why)
-        if isinstance(why, SpotifyOauthError):
-            self.status.update(spotify="Login expired", user=None)
-        elif isinstance(why, SpotifyException) and why.http_status == 429:
-            self._rate_limited(why)
-        self._media_key(action)
+    def _stood_in(self, action: str) -> None:
+        """A media key did what Spotify hadn't. Whoever pressed Pause again meanwhile, because nothing happened, meant
+        this one: each of them would toggle."""
+        if action == "pause":
+            self._paused_by_key_at = time.monotonic()
+
+    def _still_to_do(self, action: str, unsure: bool) -> bool:
+        """Spotify didn't answer. If it has done it all the same, the media key would make it two songs, or a pause
+        that ends at once. That shows in Spotify's window, when the music is on this PC."""
+        if unsure:
+            self._stop.wait(LOOK_AGAIN_S)
+        was, title = self._window_title, spotify_window.read_title()
+        playing = spotify_window.state_from_title(title or "")
+        if title != was if action in MEDIA_TEXT else playing != spotify_window.state_from_title(was or ""):
+            log.info("%s is done already, says Spotify's window", action)  # or it was the mouse, while nothing happened
+            return False
+        if unsure and not (playing or title and self._last_pb and self._last_pb.here):
+            self._notify("No connection")
+            return False
+        return True
 
     def _play_pause(self, sp: SpotifyClient) -> None:
         """Toggle. The music may have been paused or started elsewhere (mouse, another keyboard, phone)
@@ -1105,6 +1272,12 @@ class Service:
             self._last_pb, self._last_pb_at = pb, time.monotonic()
             self.status.update(progress_ms=pb.progress_ms, duration_ms=pb.duration_ms, playing=pb.is_playing,
                                progress_at=time.monotonic())
+        if pb is None and spotify_window.is_open():  # nothing is active
+            if spotify_window.is_playing():  # its servers don't see this PC: a media key reaches it
+                raise NoDevice()
+            sp.play_here()  # a media key could start a video in the browser instead
+            self._played(True)
+            return
         play = not (pb and pb.is_playing)
         try:
             sp.play() if play else sp.pause()
@@ -1128,13 +1301,20 @@ class Service:
             self._action_text("Play/Pause")
 
     def _played(self, playing: bool) -> None:
+        """A key press has played or paused the music."""
+        self._note_playing(playing)
+        self._toggled_at = time.monotonic()
+        self._action_text("Playing" if playing else "Paused")
+        self.play_effect(playing)
+
+    def _note_playing(self, playing: bool) -> None:
         """Record the new state right away, so a quick second press toggles back
         instead of reusing the state from before the first press."""
         st = self.status
         if st.get("playing") and st.get("duration_ms"):  # keep the song position right across the toggle
             st["progress_ms"] = min(st["duration_ms"], st.get("progress_ms", 0)
                                     + int((time.monotonic() - st.get("progress_at", time.monotonic())) * 1000))
-        st["progress_at"] = self._last_pb_at = self._toggled_at = time.monotonic()
+        st["progress_at"] = self._last_pb_at = time.monotonic()
         if self._last_pb is not None:
             self._last_pb = dataclasses.replace(self._last_pb, is_playing=playing,
                                                 progress_ms=st.get("progress_ms") or self._last_pb.progress_ms)
@@ -1143,8 +1323,6 @@ class Service:
             except Disconnected:
                 pass
         self.status["playing"] = playing
-        self._action_text("Playing" if playing else "Paused")
-        self.play_effect(playing)
 
     def _send_volume(self, again: bool) -> None:
         """The knob's newest value to Spotify. A quick turn makes dozens of steps a second and every request
@@ -1158,7 +1336,7 @@ class Service:
         if value is None:
             return
         if now < max(self._backoff_until, self._volume_hold_until):
-            self._volume_held, self._volume_held_at = value, now
+            self._hold_volume(value)
             return
         try:
             sp = self._ready_client()
@@ -1166,26 +1344,32 @@ class Service:
                 return
             self._volume_at = now
             sp.set_volume(value)
-            self._online()
+            self._online(sp)
             self._volume_held = None
         except (NoDevice, SpotifyException, requests.RequestException) as e:
             self._volume_hold_until = now + VOLUME_HOLD_S
             locked = getattr(e, "http_status", None) == 403  # this device won't take any value
-            self._volume_held, self._volume_held_at = None if again or locked else value, now
+            self._hold_volume(None if again or locked else value)
             if self._volume_held is not None:
                 self._next_poll = min(self._next_poll, self._volume_hold_until)
             raise
 
+    def _hold_volume(self, value: int | None) -> None:
+        self._volume_held, self._volume_held_at = value, time.monotonic()
+        self._volume_held_for = self._last_pb.device if self._last_pb else None
+
     def _do_action(self, action: str, pressed_at: float | None = None) -> None:
+        if action != "volume" and pressed_at is not None and self._too_late(action, pressed_at):
+            log.info("%s dropped: it was pressed %.1f s ago", action, time.monotonic() - pressed_at)
+            self._notify("No connection")
+            return
+        if action == "pause" and pressed_at is not None and pressed_at < self._paused_by_key_at:
+            log.info("pause dropped: pressed again before the one before it had worked")
+            return
         if action in MEDIA_ACTIONS:  # these work whatever state Spotify's side is in
             if action != "pause":
                 self._last_like = None  # another song: the next Like is for that one
-            try:
-                sp = None if self.paused_for() else self._ready_client()
-            except (SpotifyException, SpotifyOauthError, requests.RequestException) as e:
-                self._use_media_key(action, e)
-            else:
-                self._media(sp, action)
+            self._media(action)
             return
         if action == "volume":
             self._send_volume(again=pressed_at is None)
@@ -1204,7 +1388,7 @@ class Service:
                 self._notify("No playlist set")
                 return
             sp.play_context(f"spotify:playlist:{cfg.play_playlist_id}")
-            self._online()
+            self._online(sp)
             self._notify("Playing playlist")
             return
 
@@ -1214,7 +1398,7 @@ class Service:
             _, tid, _ = self._last_like  # pressed twice quickly: undo, without asking first what is playing
             self._last_like = None
             sp.unlike(tid)
-            self._online()
+            self._online(sp)
             self._set_liked(tid, False)
             log.info("unliked")
             self._notify("Unliked")
@@ -1222,20 +1406,20 @@ class Service:
 
         # The rest need to know what is playing right now.
         pb: Playback | None = sp.playback()
-        self._online()
+        self._online(sp)
+        nothing = "Songs only" if pb and pb.title else "Nothing playing"  # a podcast, one's own file, an ad
         if action == "multi":
             if pb is None:
                 self._notify("Nothing playing")
             elif cfg.multi_mode == "shuffle":
-                sp.set_shuffle(not pb.shuffle)
-                self._notify("Shuffle off" if pb.shuffle else "Shuffle on")
+                done = self._allowed(sp.set_shuffle, not pb.shuffle)
+                self._notify(("Shuffle off" if pb.shuffle else "Shuffle on") if done else "Shuffle not allowed")
             elif cfg.multi_mode == "repeat":
                 new = REPEAT_CYCLE.get(pb.repeat, "off")
-                sp.set_repeat(new)
-                self._notify(REPEAT_TEXT[new])
+                self._notify(REPEAT_TEXT[new] if self._allowed(sp.set_repeat, new) else "Repeat not allowed")
         elif action == "like":
             if pb is None or not pb.track_id:
-                self._notify("Nothing playing")
+                self._notify(nothing)
             else:
                 new = sp.like(pb.track_id)
                 self._set_liked(pb.track_id, True)
@@ -1246,7 +1430,17 @@ class Service:
             if not cfg.add_playlist_id:
                 self._notify("No playlist set")
             elif pb is None or not pb.track_id or not pb.uri:
-                self._notify("Nothing playing")
+                self._notify(nothing)
             else:
-                sp.add_to_playlist(cfg.add_playlist_id, pb.uri)
-                self._notify("Added to playlist")
+                try:
+                    sp.add_to_playlist(cfg.add_playlist_id, pb.uri)
+                except SpotifyException as e:
+                    if e.http_status == 404:
+                        self._notify("Playlist not found")
+                    elif e.http_status == 403 and "scope" not in str(e).lower():  # somebody else's
+                        self._notify("Can't add to this playlist")
+                    else:
+                        raise
+                    log.warning("Adding to the playlist: %s", e)
+                else:
+                    self._notify("Added to playlist")

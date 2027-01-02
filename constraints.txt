@@ -1,0 +1,35 @@
+# Exactly the versions that the download is made and tested with. What is needed at all is in requirements.txt.
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+comtypes==1.5.1
+customtkinter==6.0.0
+darkdetect==0.8.0
+hidapi==0.16.0
+idna==3.22
+numpy==2.6.0
+packaging==26.4
+pillow==13.0.0
+psutil==7.2.2
+pycaw==20260927
+pycparser==3.12
+pystray==0.19.5
+redis==8.2.1
+requests==2.34.2
+six==1.17.0
+SoundCard==0.4.6
+spotipy==2.26.1
+urllib3==2.8.1
+# building and testing
+altgraph==0.17.5
+colorama==0.4.6
+iniconfig==2.3.1
+pefile==2024.8.26
+pluggy==1.7.0
+Pygments==2.21.1
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pytest==9.2.0
+pywin32-ctypes==0.2.3
+ruff==0.17.8
+setuptools==84.2.1

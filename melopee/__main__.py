@@ -12,12 +12,14 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
 import argparse  # noqa: E402
+import ctypes
 import faulthandler
 import logging
 import logging.handlers
 import socket
 import sys
 import threading
+from ctypes import wintypes
 from pathlib import Path
 
 from . import __version__, brand
@@ -25,8 +27,17 @@ from .config import APP_DIR, LOG_PATH, Config, bring_over
 from .service import Service
 
 INSTANCE_PORT = 47653  # localhost only; used to make sure only one copy runs
+ANSWER_S = 10          # how long to wait for the other copy's answer: a PC is busy at sign-in
+CRASH_LOG_MOST = 1_000_000
 
 log = logging.getLogger(__name__)
+
+
+def _session() -> bytes:
+    """The number of this Windows session. Two people can be signed in at once, and both have the same ports."""
+    number = wintypes.DWORD()
+    ctypes.WinDLL("kernel32").ProcessIdToSessionId(os.getpid(), ctypes.byref(number))
+    return str(number.value).encode()
 
 
 class SingleInstance:
@@ -57,20 +68,51 @@ class SingleInstance:
             with conn:
                 conn.settimeout(2)  # a connection that says nothing must not block the next one
                 try:
-                    if conn.recv(16) == b"show":
-                        self.asked = True
-                        if self.on_show:
-                            self.on_show()
+                    what, *session = conn.recv(16).split() or [b""]
+                    if what != b"show":
+                        continue
+                    if session and session != [_session()]:
+                        conn.sendall(b"elsewhere")
+                        continue
+                    self.asked = True
+                    if self.on_show:
+                        self.on_show()
+                    conn.sendall(b"here")
                 except OSError:
                     pass
 
     @staticmethod
-    def ask_primary_to_show() -> None:
-        try:
-            with socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=2) as s:
-                s.sendall(b"show")
-        except OSError:
-            pass
+    def ask_primary_to_show() -> str | None:
+        """What the copy that runs already says: "here" if it shows its window, "elsewhere" if it is open for another
+        user of the PC. "" if nothing sensible comes, and None if there is nobody."""
+        for question in (b"show " + _session(), b"show"):  # up to 0.31 it knows only the second one
+            try:
+                s = socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=2)
+            except OSError:
+                return None
+            with s:
+                s.settimeout(ANSWER_S)
+                try:
+                    s.sendall(question)
+                    answer = s.recv(16).decode("ascii", "replace")
+                except TimeoutError:
+                    return ""
+                except OSError:
+                    answer = None
+            if answer:
+                return answer if answer in ("here", "elsewhere") else ""
+        return "here"  # up to 0.31 it doesn't answer, and just does it
+
+
+def _start_anyway(answer: str) -> bool:
+    """Tells the user why the copy that runs already doesn't come up."""
+    if answer == "elsewhere":
+        text, buttons = (f"{brand.NAME} is open for another user of this PC, and the keyboard works with one at a time. "
+                         "Quit it there first."), 0
+    else:
+        text, buttons = (f"{brand.NAME} seems to be open already, but it doesn't answer. Maybe it hangs, or another "
+                         f"program uses its port ({INSTANCE_PORT}).\n\nStart it anyway?"), 0x4 | 0x100  # yes, or rather no
+    return ctypes.WinDLL("user32").MessageBoxW(None, text, brand.NAME, 0x30 | 0x10000 | buttons) == 6
 
 
 def setup_logging(debug: bool) -> None:
@@ -91,7 +133,13 @@ def setup_logging(debug: bool) -> None:
     # Native crashes (e.g. inside ctypes/COM) kill the process before Python can log anything;
     # faulthandler still writes every thread's Python stack to crash.log when that happens.
     global _crash_file
-    _crash_file = open(APP_DIR / "crash.log", "a", encoding="utf-8")
+    crashes = APP_DIR / "crash.log"
+    try:
+        if crashes.stat().st_size > CRASH_LOG_MOST:  # errors that were dealt with can end up in it too
+            crashes.replace(APP_DIR / "crash.old.log")
+    except OSError:
+        pass
+    _crash_file = open(crashes, "a", encoding="utf-8")
     faulthandler.enable(_crash_file, all_threads=True)
 
     # Errors in background threads would otherwise only go to stderr, which pythonw doesn't have.
@@ -110,7 +158,12 @@ def main() -> None:
     ap.add_argument("--headless", action="store_true", help="run without any window or tray icon")
     ap.add_argument("--debug", action="store_true", help="verbose logging")
     ap.add_argument("--finish-update", nargs=2, metavar=("PID", "FOLDER"), help=argparse.SUPPRESS)
+    ap.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.self_test:  # is the .exe complete? See appupdate.py
+        from . import appupdate
+        sys.exit(appupdate.self_test())
 
     if args.finish_update:  # started by the version before this one, see appupdate.py
         from . import appupdate
@@ -120,8 +173,15 @@ def main() -> None:
 
     instance = SingleInstance()
     if not instance.primary:
-        SingleInstance.ask_primary_to_show()
-        return
+        answer = SingleInstance.ask_primary_to_show()
+        if answer == "here":
+            return
+        by_hand = not (args.minimized or args.headless)
+        if answer is not None and not (by_hand and _start_anyway(answer)):
+            setup_logging(args.debug)
+            log.warning("Not started: another copy has port %d (%s)", INSTANCE_PORT, answer or "no answer")
+            return
+        instance = SingleInstance()  # the other copy may have closed meanwhile
 
     try:
         moved = bring_over()
@@ -131,6 +191,8 @@ def main() -> None:
     if moved:
         log.info("Settings and login from %s: %s", brand.OLD_SLUG, "copied" if moved is True else moved)
     log.info("%s %s starting, config in %s", brand.NAME, __version__, APP_DIR)
+    if not instance.primary:
+        log.warning("Port %d can't be used, so a second copy of the app won't be noticed", INSTANCE_PORT)
 
     service = Service(Config.load())
     c = service.config
@@ -144,7 +206,9 @@ def main() -> None:
     autostart.refresh()  # keeps "Start with Windows" pointing at this copy of the app
     try:
         if args.headless:
-            threading.Event().wait()  # until Ctrl+C
+            until_ctrl_c = threading.Event()
+            while not until_ctrl_c.wait(1):  # Windows doesn't interrupt a wait without an end
+                pass
         else:
             from .gui import run
             run(service, start_hidden=args.minimized, instance=instance)

@@ -11,7 +11,9 @@ import hid
 
 log = logging.getLogger(__name__)
 
-VENDOR_IDS = (0x239A, 0x2E8A)  # Adafruit TinyUSB default, Raspberry Pi
+KEYBOARD_ID = (0x239A, 0xCAFE)  # original firmware and Pepinot: the defaults of Adafruit's USB library
+VENDOR_IDS = (0x239A, 0x2E8A)   # built with other versions of the tools it can have Raspberry Pi's
+NAMES = ("Pepinot", "Melopee")  # what the keyboard calls itself; the second one up to Pepinot v0.7
 VENDOR_USAGE_PAGE = 0xFF00
 REPORT_SIZE = 64
 MAX_TEXT_BYTES = REPORT_SIZE - 1  # one byte for the command character
@@ -20,6 +22,7 @@ ACK_TEXT = "request finnished"  # sic: exactly what the original app sends
 
 # Order of bytes 0..5 in the input report.
 BUTTONS = ("like", "multi", "playlist", "previous", "pause", "next")
+RELEASE_BOUNCE_S = 0.04  # original firmware: a key let go can seem pressed again for a moment
 DEBOUNCE_S = 0.15       # the original firmware reports every bounce of the contacts
 DEBOUNCE_OWN_S = 0.04   # ours has filtered them already: a really fast double press must count
 
@@ -39,26 +42,38 @@ def fit_text(text: str, limit: int = MAX_TEXT_BYTES, max_chars: int | None = Non
     return cut.encode("utf-8") + b"..."
 
 
+def find_keyboards() -> list[bytes]:
+    """The paths of everything that can be the keyboard, those with its name first. Other boards share its IDs."""
+    named, others = [], []
+    for vendor in VENDOR_IDS:  # one maker at a time: listing all devices takes about ten times as long
+        for d in hid.enumerate(vendor):
+            if d["vendor_id"] != vendor or d.get("usage_page") != VENDOR_USAGE_PAGE:
+                continue
+            if d.get("product_string") in NAMES:
+                named.append(d["path"])
+            elif (vendor, d["product_id"]) == KEYBOARD_ID:
+                others.append(d["path"])
+    return named + others
+
+
 def find_keyboard_path() -> bytes | None:
-    for d in hid.enumerate():
-        if d["vendor_id"] not in VENDOR_IDS:
-            continue
-        if d.get("usage_page") == VENDOR_USAGE_PAGE or d.get("interface_number") == 2:
-            return d["path"]
-    return None
+    return next(iter(find_keyboards()), None)
 
 
 class Keyboard:
     def __init__(self) -> None:
         self._dev = None
         self._lock = threading.Lock()
+        self._turn = threading.Lock()  # held while waiting to write: reading, which never stops, lets it go first
         self._buttons = [0] * len(BUTTONS)
         self._last_press = [0.0] * len(BUTTONS)
+        self._last_release = [0.0] * len(BUTTONS)
         self._volume: int | None = None
         self.fw_version = 0  # 0 = original firmware; 2+ = our firmware (per-key LEDs, Cyrillic font)
         self.knob_raw: int | None = None  # firmware v3+: 12-bit knob reading
         self.stats: dict | None = None  # firmware v6+: usage statistics (see _decode)
         self.watchdog_reset = False  # firmware v7+: the keyboard's last restart came from its watchdog
+        self._refused = ""  # why it couldn't be opened the last time
 
     @property
     def connected(self) -> bool:
@@ -69,15 +84,20 @@ class Keyboard:
         return self._volume
 
     def open(self) -> bool:
-        path = find_keyboard_path()
-        if path is None:
+        refused = ""
+        for path in find_keyboards():
+            dev = hid.device()
+            try:
+                dev.open_path(path)
+                break
+            except OSError as e:
+                refused = str(e)
+        else:
+            if refused and refused != self._refused:  # it is tried every two seconds
+                log.warning("Found keyboard but could not open it: %s", refused)
+            self._refused = refused
             return False
-        dev = hid.device()
-        try:
-            dev.open_path(path)
-        except OSError as e:
-            log.warning("Found keyboard but could not open it: %s", e)
-            return False
+        self._refused = ""
         self._dev = dev
         self._buttons = [0] * len(BUTTONS)
         self._volume = None
@@ -104,29 +124,32 @@ class Keyboard:
     def send(self, cmd: str, text: str, max_chars: int | None = None) -> None:
         self._write(cmd.encode() + fit_text(text, max_chars=max_chars))
 
-    def _write(self, data: bytes) -> None:
-        payload = (b"\0" + data).ljust(REPORT_SIZE + 1, b"\0")
-        with self._lock:
+    def _write(self, *parts: bytes) -> None:
+        with self._turn, self._lock:
             if self._dev is None:
                 raise Disconnected()
-            try:
-                n = self._dev.write(payload)
-            except (OSError, ValueError) as e:
-                n = -1
-                log.debug("write failed: %s", e)
+            n = 0
+            for data in parts:
+                try:
+                    n = self._dev.write((b"\0" + data).ljust(REPORT_SIZE + 1, b"\0"))
+                except (OSError, ValueError) as e:
+                    n = -1
+                    log.debug("write failed: %s", e)
+                if n is None or n < 0:
+                    break
         if n is None or n < 0:
             self.close()
             raise Disconnected()
 
     def set_track(self, artist: str, title: str) -> None:
         # A single space clears a line (an empty string would too, but this matches the original app).
-        self.send("2", artist or " ", MAX_DISPLAY_CHARS)
-        self.send("3", title or " ", MAX_DISPLAY_CHARS)
+        self._write(b"2" + fit_text(artist or " ", max_chars=MAX_DISPLAY_CHARS),
+                    b"3" + fit_text(title or " ", max_chars=MAX_DISPLAY_CHARS))
 
     def set_picture(self, title: bool, width: int, rows: int, bits: bytes) -> None:
         """'I' (firmware v8+): the title or the artist as a picture, in parts (see picture.py)."""
-        for at in range(0, len(bits), 57):
-            self._write(struct.pack("<cBHBH", b"I", title, width, rows, at) + bits[at:at + 57])
+        self._write(*(struct.pack("<cBHBH", b"I", title, width, rows, at) + bits[at:at + 57]
+                      for at in range(0, len(bits), 57)))
 
     def notify(self, text: str) -> None:
         """Pop-up for 2.5 s. Firmware puts the first word on line 1 and the rest on line 2
@@ -155,7 +178,7 @@ class Keyboard:
         self.send("P", f"{max(0, int(pos_ms))},{max(0, int(len_ms))},{1 if playing else 0}")
 
     def set_progress_style(self, style: int, flags: int) -> None:
-        """'S' (firmware v4+): 0 off, 1 hairline, 2 framed, 3 times + bar, 4 dotted, 5 framed test (v5).
+        """'S' (firmware v4+): 0 off, 1 hairline, 2 framed, 3 times + bar, 4 dotted.
 
         flags: bit0 alternate with artist; v5: bit1 hide elapsed, bit2 hide remaining, bit3 whole length."""
         self.send("S", f"{style},{flags}")
@@ -181,6 +204,8 @@ class Keyboard:
 
     def read_events(self, timeout_ms: int = 30) -> list[tuple[str, object]]:
         """Returns [('button', name) | ('volume', 0..100)]. Button events fire on press only."""
+        with self._turn:
+            pass
         with self._lock:
             if self._dev is None:
                 raise Disconnected()
@@ -224,7 +249,10 @@ class Keyboard:
         new = [1 if b else 0 for b in data[: len(BUTTONS)]]
         pause = DEBOUNCE_OWN_S if self.fw_version >= 2 else DEBOUNCE_S
         for i, (old, cur) in enumerate(zip(self._buttons, new)):
-            if cur and not old and now - self._last_press[i] >= pause:
+            if old and not cur:
+                self._last_release[i] = now
+            bounce = self.fw_version < 2 and now - self._last_release[i] < RELEASE_BOUNCE_S
+            if cur and not old and not bounce and now - self._last_press[i] >= pause:
                 self._last_press[i] = now
                 events.append(("button", BUTTONS[i]))
         self._buttons = new

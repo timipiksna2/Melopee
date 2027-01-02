@@ -1,7 +1,7 @@
 """Name, logo and accent colour of the public edition."""
 
 NAME = "Melopee"                # must not contain "Spotify" ("for Spotify" in a description is fine)
-FIRMWARE = "Pepinot"            # the keyboard's own software, also in its .ino (tools/build_public.py)
+FIRMWARE = "Pepinot"            # the keyboard's own software, also in its .ino
 SLUG = "Melopee"                # settings folder, .exe, autostart entry
 OLD_SLUG = ""                   # no earlier name to bring settings over from
 ACCENT = "#EB7F38"              # marquee-orange (#E56A22), a little lighter: easier to look at under black text

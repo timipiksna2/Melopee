@@ -44,19 +44,20 @@ class PeakMeter:
 class SystemVolume:
     """Create and use from one thread (COM is initialised per thread)."""
 
-    REOPEN_S = 10.0  # re-resolve the default device now and then (headphones plugged in, ...)
+    REOPEN_S = 1.0  # after a pause this long the knob looks for the default device again (headphones plugged in, ...)
 
     def __init__(self) -> None:
         import comtypes
 
         comtypes.CoInitialize()
         self._ep = None
-        self._opened = 0.0
+        self._used = 0.0
 
     def set(self, percent: int) -> None:
-        if self._ep is None or time.monotonic() - self._opened > self.REOPEN_S:
+        now = time.monotonic()
+        if self._ep is None or now - self._used > self.REOPEN_S:
             self._ep = self._open()
-            self._opened = time.monotonic()
+        self._used = now
         try:
             self._ep.SetMasterVolumeLevelScalar(max(0, min(100, percent)) / 100.0, None)
         except Exception:

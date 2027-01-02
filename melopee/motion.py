@@ -69,6 +69,10 @@ for _dll, _name, _res, _args in (
         (user32, "MonitorFromWindow", wt.HANDLE, [wt.HWND, wt.DWORD]),
         (user32, "MonitorFromPoint", wt.HANDLE, [wt.POINT, wt.DWORD]),
         (user32, "GetSystemMetrics", ctypes.c_int, [ctypes.c_int]),
+        (user32, "ScreenToClient", wt.BOOL, [wt.HWND, ctypes.POINTER(wt.POINT)]),
+        (user32, "MapWindowPoints", ctypes.c_int, [wt.HWND, wt.HWND, ctypes.POINTER(wt.POINT), wt.UINT]),
+        (user32, "ChildWindowFromPointEx", wt.HWND, [wt.HWND, wt.POINT, wt.UINT]),
+        (user32, "GetAsyncKeyState", ctypes.c_short, [ctypes.c_int]),
         (user32, "CreateIconFromResourceEx", wt.HICON, [ctypes.c_char_p, wt.DWORD, wt.BOOL, wt.DWORD, ctypes.c_int,
                                                         ctypes.c_int, wt.UINT]),
         (user32, "GetMonitorInfoW", wt.BOOL, [wt.HANDLE, ctypes.c_void_p]),
@@ -144,6 +148,11 @@ def paint(area) -> None:
             break
 
 
+def repaint(win) -> None:
+    """Has the whole window drawn again, also what Windows takes for drawn (~70 ms with the Guide open)."""
+    user32.RedrawWindow(user32.GetAncestor(win.winfo_id(), 2), None, None, 0x1 | 0x80 | 0x400)  # with children and frame
+
+
 def soft_corners(win, border: str) -> bool:
     """Windows 11: rounded corners, a thin outline and a shadow for a window without a title bar."""
     r, g, b = (int(border[i:i + 2], 16) for i in (1, 3, 5))
@@ -189,6 +198,32 @@ def screen_at(x: int, y: int) -> tuple[tuple[int, int, int, int], float] | None:
 
 def on_a_screen(x: int, y: int) -> bool:
     return bool(user32.MonitorFromPoint(wt.POINT(x, y), 0))
+
+
+def screens() -> tuple[int, ...]:
+    """Changes when a screen is switched on or off: where they all are together, and how many."""
+    return tuple(user32.GetSystemMetrics(which) for which in range(76, 81))
+
+
+def parts_at(win, x: int, y: int) -> list[int] | None:
+    """The handles of the window's parts at this place of the screen, each in the one before. Unlike Tk's
+    winfo_containing it isn't stopped by another program's window in front. None if it can't be told."""
+    at, p = win.winfo_id(), wt.POINT(x, y)
+    if not user32.ScreenToClient(at, ctypes.byref(p)):
+        return None
+    parts = [at]
+    while True:
+        part = user32.ChildWindowFromPointEx(at, p, 1)  # the foremost that isn't hidden
+        if not part or part == at:
+            return parts
+        user32.MapWindowPoints(at, part, ctypes.byref(p), 1)
+        parts.append(part)
+        at = part
+
+
+def mouse_down() -> bool:
+    """Anywhere, so also while a window is dragged by its title bar."""
+    return any(user32.GetAsyncKeyState(button) < 0 for button in (1, 2))
 
 
 def icon_handle(img: Image.Image) -> int:
@@ -260,7 +295,7 @@ class TextPen:
 
     def _choose(self, dc, text: str) -> None:
         """Selects the first font with every letter of the text, or Segoe UI if none has."""
-        n = len(text.encode("utf-16-le")) // 2
+        n = len(text.encode("utf-16-le", "surrogatepass")) // 2  # some names end in half an emoji
         found = (wt.WORD * max(1, n))()
         for font in self.fonts:
             gdi32.SelectObject(dc, font)

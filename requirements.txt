@@ -8,3 +8,5 @@ pillow>=10
 pystray>=0.19
 soundcard>=0.4.3
 numpy>=1.26
+psutil
+urllib3>=2

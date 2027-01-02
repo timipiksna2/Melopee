@@ -35,7 +35,7 @@ log = logging.getLogger(__name__)
 
 ASSETS = Path(__file__).parent / "assets"
 BACKUPS = APP_DIR / "backups"
-FIRMWARE_VERSION = 8                 # of assets/pepinot.uf2; tools/build_public.py compares it with the source
+FIRMWARE_VERSION = 9                 # of assets/pepinot.uf2, the number in its source
 REPO = "timipiksna2/Melopee"         # its releases have the firmware as a file of its own, for older apps too
 KEYBOARDS = ("VID_239A&PID_CAFE",)   # original firmware and Pepinot
 HELPER = (0xCAFE, 0x4B42)
@@ -51,12 +51,19 @@ k32.CloseHandle.argtypes = (wt.HANDLE,)
 
 
 def version_name(n: int) -> str:
-    """The keyboard reports one number; Pepinot is still an alpha, so 8 is v0.8.0-alpha."""
+    """The keyboard reports one number; Pepinot is still an alpha, so 9 is v0.9.0-alpha."""
     return f"v0.{n}.0-alpha"
 
 
 class UpdateError(Exception):
     """Says in plain words what went wrong."""
+
+    saved: Path | None = None  # the backup, if there was one by then
+
+
+AS_IT_WAS = "Nothing on it has changed. Unplug it, plug it in again and try again."
+REPLUG = ("Unplug it and plug it in again. If it stays dark, hold B on the small board inside it, tap R, let go of B, "
+          "and try again.")
 
 
 # ---- where the firmware comes from ----
@@ -125,7 +132,8 @@ k32.GetCommState.argtypes = k32.SetCommState.argtypes = (wt.HANDLE, ctypes.POINT
 # ---- into boot mode ----
 
 def serial_port() -> str | None:
-    """The keyboard's serial port, such as COM4, if it is plugged in."""
+    """The keyboard's serial port, such as COM4, if it is plugged in. Other boards can have the same USB IDs: with
+    two of them there is no telling which one is the keyboard."""
     here = set()
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
@@ -133,6 +141,7 @@ def serial_port() -> str | None:
                 here.add(winreg.EnumValue(key, i)[1])
     except OSError:
         return None
+    found = set()
     for name in KEYBOARDS:
         root = rf"SYSTEM\CurrentControlSet\Enum\USB\{name}&MI_00"
         try:
@@ -147,8 +156,10 @@ def serial_port() -> str | None:
             except OSError:
                 continue
             if port in here:
-                return port
-    return None
+                found.add(port)
+    if len(found) > 1:
+        raise UpdateError("Two boards that could be the keyboard are plugged in. Unplug the other one and try again.")
+    return found.pop() if found else None
 
 
 def _touch(port: str) -> None:
@@ -203,7 +214,7 @@ def _wait(what: Callable[[], object], seconds: float):
 def enter_boot_mode() -> Path:
     drive = boot_drive()
     port = serial_port()
-    if drive and port:  # it could be anything
+    if drive and (port or find_keyboard_path()):  # the keyboard is still running, so it could be anything
         raise UpdateError(f"Another board is in update mode (drive {drive.drive}). Unplug it and try again.")
     if drive:
         return drive
@@ -230,7 +241,7 @@ def copy_uf2(uf2: bytes, drive: Path, progress: Callable[[float], None] = lambda
             os.fsync(f.fileno())
     except OSError as e:
         if done < len(uf2):
-            raise UpdateError(f"Copying to the keyboard failed: {e}") from e
+            raise UpdateError(f"Copying to the keyboard failed ({e.strerror or e}). {REPLUG}") from e
         log.info("the drive went away while closing the file: %s", e)
 
 
@@ -265,40 +276,49 @@ class Helper:
 
         path = _wait(find, 15)
         if not path:
-            raise UpdateError("The backup helper didn't start on the keyboard.")
+            raise UpdateError(f"The backup helper didn't start on the keyboard. {AS_IT_WAS}")
         self.dev = hid.device()
-        self.dev.open_path(path)
+        try:
+            self.dev.open_path(path)
+        except OSError as e:
+            raise UpdateError(f"The backup helper on the keyboard couldn't be reached ({e}). {AS_IT_WAS}") from e
         info = self._ask(b"I")
         self.size = struct.unpack_from("<I", info, 4)[0]
         if info[1] != 1 or self.size % BLOCK or not 0 < self.size <= 1 << 24:
-            raise UpdateError("The backup helper gave an answer that makes no sense.")
+            raise UpdateError(f"The backup helper gave an answer that makes no sense. {AS_IT_WAS}")
 
     def _send(self, data: bytes) -> None:
         if self.dev.write(b"\0" + data.ljust(64, b"\0")) < 0:
-            raise UpdateError("The keyboard was unplugged.")
+            raise UpdateError(f"The keyboard was unplugged. {AS_IT_WAS}")
+
+    def _get(self, timeout_ms: int) -> bytes:
+        try:
+            return bytes(self.dev.read(64, timeout_ms))
+        except OSError as e:
+            raise UpdateError(f"The keyboard was unplugged. {AS_IT_WAS}") from e
 
     def _ask(self, data: bytes) -> bytes:
         for _ in range(5):
             self._drain()
             self._send(data)
-            got = bytes(self.dev.read(64, 1000))
+            got = self._get(1000)
             if got[:1] == data[:1]:
                 return got
-        raise UpdateError("The backup helper doesn't answer.")
+        raise UpdateError(f"The backup helper doesn't answer. {AS_IT_WAS}")
 
     def _drain(self) -> None:
-        while self.dev.read(64, 1):
+        while self._get(1):
             pass
 
     def _try_block(self, n: int) -> bytes | None:
         self._send(struct.pack("<cH", b"S", n))
-        head = bytes(self.dev.read(64, 1000))
+        head = self._get(1000)
         if len(head) != 64 or head[0] != ord("H") or struct.unpack_from("<H", head, 2)[0] != n:
             return None
         crc = struct.unpack_from("<I", head, 8)[0]
         data = b"\xff" * BLOCK if head[4] else b""
         for i in range(0 if head[4] else PARTS):
-            part = bytes(self.dev.read(64, 1000))
+            part = self._get(1000)
             if len(part) != 64 or part[:4] != struct.pack("<cBH", b"D", i, n):
                 return None
             data += part[4:]
@@ -315,7 +335,7 @@ class Helper:
                 again += 1
                 self._drain()
             else:
-                raise UpdateError(f"Reading the keyboard failed at block {n}.")
+                raise UpdateError(f"Reading the keyboard failed at block {n}. {AS_IT_WAS}")
             out.append(data)
             progress((n + 1) * BLOCK / self.size)
         log.info("read %d bytes, %d blocks a second time", self.size, again)
@@ -350,22 +370,31 @@ def backups() -> list[Path]:
 def _save(flash: bytes, what: str) -> Path:
     uf2 = to_uf2(flash)
     for old in backups():
-        if old.stat().st_size == len(uf2) and old.read_bytes() == uf2:
+        try:
+            same = old.stat().st_size == len(uf2) and old.read_bytes() == uf2
+        except OSError:  # in use, or only in the cloud
+            continue
+        if same:
             log.info("already saved as %s", old.name)
             return old
-    BACKUPS.mkdir(parents=True, exist_ok=True)
     to = BACKUPS / f"{time.strftime('%Y-%m-%d %H.%M.%S')} {what}.uf2"
     part = to.with_suffix(".part")
     try:
+        BACKUPS.mkdir(parents=True, exist_ok=True)
         with open(part, "wb") as f:
             f.write(uf2)
             f.flush()
             os.fsync(f.fileno())
         if part.read_bytes() != uf2:
-            raise UpdateError("The backup couldn't be saved properly.")
+            raise UpdateError("The backup couldn't be saved properly. Nothing on the keyboard has changed; try again.")
         part.replace(to)
+    except OSError as e:
+        raise UpdateError(f"The backup couldn't be saved ({e.strerror or e}). Nothing on the keyboard has changed.") from e
     finally:
-        part.unlink(missing_ok=True)
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass  # a virus scanner has it; that must not hide what went wrong
     log.info("saved %s", to.name)
     return to
 
@@ -402,17 +431,20 @@ def install(uf2: bytes, what: str, report: Report = lambda step, share: None) ->
     if not for_flash(uf2):
         raise UpdateError("This file isn't a complete firmware for the keyboard.")
     saved = back_up(what, report, boot_mode_after=True)
-    drive = _wait(boot_drive, 15)
-    if not drive:
-        raise UpdateError("The keyboard didn't go back into update mode. Nothing on it has changed; try again.")
-    step = "Installing"
-    log.info("installing %d KB", len(uf2) // 2048)
-    report(step, 0.0)
-    copy_uf2(uf2, drive, lambda share: report(step, share))
-    report("Waiting for the keyboard", None)
-    if not _wait(find_keyboard_path, 20):
-        raise UpdateError("The keyboard didn't come back. Unplug it, plug it in again, and if it stays dark: hold B on "
-                          "the small board, tap R, let go of B, and try again.")
+    try:
+        drive = _wait(boot_drive, 15)
+        if not drive:
+            raise UpdateError(f"The keyboard didn't go back into update mode. {AS_IT_WAS}")
+        step = "Installing"
+        log.info("installing %d KB", len(uf2) // 2048)
+        report(step, 0.0)
+        copy_uf2(uf2, drive, lambda share: report(step, share))
+        report("Waiting for the keyboard", None)
+        if not _wait(find_keyboard_path, 20):
+            raise UpdateError(f"The keyboard didn't come back. {REPLUG}")
+    except UpdateError as e:
+        e.saved = saved
+        raise
     return saved
 
 
@@ -454,7 +486,7 @@ class Job(threading.Thread):
             log.info("done: %s", "backup" if self.uf2 is None else "installed")
         except UpdateError as e:
             log.warning("%s: %s", self.step, e)
-            self.error = str(e)
+            self.error, self.saved = str(e), self.saved or e.saved
         except Exception as e:  # noqa: BLE001
             log.exception("%s failed", self.step)
             self.error = f"Something went wrong: {e}"

@@ -15,12 +15,12 @@ belong to Spotify and its licensors.
 - The makers of Melopee alone are responsible for it. Spotify and other third parties are not liable for it.
 - Spotify is a third-party beneficiary of these terms and may enforce them.
 - You connect with your own Spotify developer app (its Client ID), so Spotify's Developer Terms apply to you too.
-  Controlling playback needs Spotify Premium.
+  Your developer app only works if you have Spotify Premium.
 
 ## Privacy
 
-- Melopee has no server, no analytics, no advertising and no cookies. It talks to Spotify, and only for
-  what you see and do in it. Nothing is sent to its makers.
+- Melopee has no server, no analytics, no advertising and no cookies. It talks to Spotify, only for
+  what you see and do in it, and to GitHub for updates. Nothing is sent to its makers.
 - About once a day, when you ask for it, and at a start while a new version is waiting, Melopee asks GitHub whether there
   is a newer Melopee. You can switch this off in the settings. It downloads and installs one only when you press Update.
 - When you open the Keyboard software window, it asks GitHub for the newest firmware, and downloads it if you update.
@@ -29,11 +29,15 @@ belong to Spotify and its licensors.
 - From your account it reads your name and picture, what is playing, whether a song is in your Liked Songs, and
   your playlists. It changes only what you ask for: playback, Liked Songs and the playlist you chose.
 - On this PC, in %APPDATA%\Melopee, it keeps your settings (with your Client ID and the playlists you
-  chose), the Spotify login, backups of the keyboard's software, and a log of connections, key presses and errors. Covers and song names are only held in
+  chose), the Spotify login, backups of the keyboard's software, and a log of connections, key presses and errors (an error
+  can contain the ID of a song or playlist). Covers and song names are only held in
   memory. Anyone who can use your Windows account can read that folder.
 - The audio graph and the Music lights listen to what your PC plays. That is measured live and never recorded.
 - Log out deletes the login and the chosen playlists from this PC. You can also remove the app's access at
-  spotify.com/account/apps. To remove everything, quit Melopee and delete the folder above.
+  spotify.com/account/apps.
+- To remove everything: if you want the keyboard's original software back, restore it first (Keyboard software in the
+  settings), because its backup is in the folder above. Then switch off Start with Windows, quit Melopee, and delete that
+  folder and the one with the program.
 - Questions: open an issue on the project's GitHub page.
 
 ## Credits

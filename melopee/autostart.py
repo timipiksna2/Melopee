@@ -1,7 +1,7 @@
 """Start with Windows: an entry in HKCU\\...\\CurrentVersion\\Run (per user, no admin rights).
 
-The app is a package in pc_app\\ and is not installed into the venv, so the command adds that
-folder to sys.path itself (a Run entry cannot set a working folder). It starts hidden in the tray.
+The app is a package that is not installed into the venv, and a Run entry cannot set a working
+folder: start.py finds it. The app starts hidden in the tray.
 Task Manager > Startup apps can switch the entry off too; enabling here switches it back on.
 """
 
@@ -30,9 +30,7 @@ def command() -> str:
     pyw = exe.with_name("pythonw.exe")  # no console window
     if exe.name.lower() == "python.exe" and pyw.exists():
         exe = pyw
-    app_dir = Path(__file__).resolve().parent.parent
-    code = f"import sys,runpy;sys.path.insert(0,r'{app_dir}');runpy.run_module('melopee',run_name='__main__')"
-    return f'"{exe}" -c "{code}" --minimized'
+    return f'"{exe}" "{Path(__file__).resolve().with_name("start.py")}" --minimized'  # 260 characters at most
 
 
 def _get(key: str, name: str = NAME) -> object | None:

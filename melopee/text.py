@@ -34,7 +34,13 @@ _PUNCT = str.maketrans({"–": "-", "—": "-", "‐": "-", "‘": "'", "’": "
 
 def strip_accents(text: str) -> str:
     text = "".join(_PLAIN.get(ch, ch) for ch in text)
-    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+    out = []
+    for ch in unicodedata.normalize("NFC", text):
+        parts = unicodedata.normalize("NFKD", ch)
+        if parts[0].isascii():  # й, ガ and 한 are letters of their own, not и, カ and ㅎ with something added
+            ch = "".join(p for p in parts if not unicodedata.combining(p))
+        out.append(ch)
+    return "".join(out)
 
 
 def for_display(text: str, accents: str = "keep", cyrillic: str = "latin") -> str:

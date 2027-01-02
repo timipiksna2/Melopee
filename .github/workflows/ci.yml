@@ -1,0 +1,57 @@
+name: Tests
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]  # the download is made with 3.13
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: constraints.txt
+      - run: python -m pip install -r requirements-dev.txt -c constraints.txt
+      - run: ruff check .
+      - run: python -m pytest -q
+      - name: Make the .exe, and see whether it has all it needs
+        if: matrix.python == '3.13'
+        run: python tools/build_exe.py
+
+  window:  # on made-up screens of every size; the app itself is for Windows only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y python3-tk python3-venv xvfb
+      - run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-dev.txt -c constraints.txt
+      - run: xvfb-run -a -s "-screen 0 2560x1440x24" .venv/bin/python -m pytest -q tests/test_window.py
+        env:
+          MELOPEE_WINDOW_TESTS: "1"
+
+  firmware:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.6.0"
+      - run: |
+          arduino-cli config init --additional-urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core update-index
+          arduino-cli core install rp2040:rp2040@6.4.0
+          arduino-cli lib install "U8g2@2.36.19" "Adafruit NeoPixel@1.15.6"
+      - run: python firmware/build.py Pepinot.uf2
+      - name: Is it the one that comes with the app?
+        shell: bash
+        run: cmp Pepinot.uf2 melopee/assets/pepinot.uf2
